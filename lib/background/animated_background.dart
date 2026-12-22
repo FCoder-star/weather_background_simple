@@ -9,7 +9,6 @@ import 'package:flutter/material.dart';
 /// - 曲线（`curve`）
 /// - 是否循环（`repeat`）
 /// - 可选子组件 `child`，会叠加在背景之上
-
 class AnimatedBackground extends StatefulWidget {
   final ImageProvider image;
   final Duration duration;
@@ -36,77 +35,94 @@ class AnimatedBackground extends StatefulWidget {
 }
 
 class _AnimatedBackgroundState extends State<AnimatedBackground>
-    with SingleTickerProviderStateMixin, WidgetsBindingObserver, RouteAware {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final AnimationController _controller;
-  late final Animation<double> _animation;
+  late CurvedAnimation _curvedAnimation;
+  late Animation<double> _animation;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    // 初始化动画控制器
     _controller = AnimationController(
       vsync: this,
       duration: widget.duration,
     );
+    _configureAnimation();
+    _startAnimation();
+  }
 
-    // 配置动画行为
+  void _configureAnimation() {
+    _curvedAnimation = CurvedAnimation(
+      parent: _controller,
+      curve: widget.curve,
+    );
+    _animation = Tween<double>(
+      begin: widget.beginScale,
+      end: widget.endScale,
+    ).animate(_curvedAnimation);
+  }
+
+  void _startAnimation() {
     if (widget.repeat) {
       _controller.repeat(reverse: true);
     } else {
       _controller.forward();
     }
-
-    // 创建带曲线效果的动画
-    _animation = CurvedAnimation(
-      parent: _controller,
-      curve: widget.curve,
-    ).drive(
-      Tween<double>(
-        begin: widget.beginScale,
-        end: widget.endScale,
-      ),
-    );
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void didUpdateWidget(AnimatedBackground oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.duration != widget.duration) {
+      _controller.duration = widget.duration;
+    }
+    if (oldWidget.curve != widget.curve ||
+        oldWidget.beginScale != widget.beginScale ||
+        oldWidget.endScale != widget.endScale) {
+      _curvedAnimation.dispose();
+      _configureAnimation();
+    }
+    if (oldWidget.repeat != widget.repeat) {
+      _startAnimation();
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _curvedAnimation.dispose();
     _controller.dispose();
     super.dispose();
   }
 
   @override
-  void didPushNext() {
-    _controller.stop();
-  }
-
-  @override
-  void didPopNext() {
-    if (widget.repeat) {
-      _controller.repeat(reverse: true);
-    } else {
-      _controller.forward();
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden) {
+      _controller.stop(canceled: false);
+    } else if (state == AppLifecycleState.resumed) {
+      if (widget.repeat) {
+        _controller.repeat(reverse: true);
+      } else if (!_controller.isCompleted) {
+        _controller.forward();
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
     return TickerMode(
-      enabled: ModalRoute.of(context)?.isCurrent ?? false,
-      child: Stack(
-        children: [
-          AnimatedBuilder(
-            animation: _animation,
-            builder: (context, _) {
-              return Transform.scale(
-                scale: _animation.value,
-                child: Container(
+      enabled: ModalRoute.of(context)?.isCurrent ?? true,
+      child: ClipRect(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            RepaintBoundary(
+              child: ScaleTransition(
+                scale: _animation,
+                child: DecoratedBox(
                   decoration: BoxDecoration(
                     image: DecorationImage(
                       image: widget.image,
@@ -114,22 +130,12 @@ class _AnimatedBackgroundState extends State<AnimatedBackground>
                     ),
                   ),
                 ),
-              );
-            },
-          ),
-          if (widget.child != null) widget.child!,
-        ],
+              ),
+            ),
+            if (widget.child != null) widget.child!,
+          ],
+        ),
       ),
     );
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive) {
-      _controller.stop();
-    } else if (state == AppLifecycleState.resumed) {
-      _controller.repeat();
-    }
   }
 }

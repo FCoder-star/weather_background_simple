@@ -1,12 +1,13 @@
-import 'dart:math';
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 /// CloudBackground
 ///
-/// 负责绘制多朵在屏幕上水平滚动的云。支持两层/多层云动画，
+/// 负责绘制多朵在屏幕上水平滚动的云。支持多层云动画，
 /// 通过不同的 `AnimationController` 和延迟启动实现云的错落重复运动。
-/// 常用配置：云图片路径、宽高、顶部位置、运动时长。
-
+/// 使用 `Transform.translate` 避免每帧触发 layout，并通过 `Image.asset(opacity: ...)`
+/// 避免 `Opacity` 组件带来的额外离屏 `saveLayer` 开销。
 class CloudBackground extends StatefulWidget {
   final String cloud1Asset;
   final String cloud2Asset;
@@ -47,13 +48,11 @@ class _CloudLayer {
   final bool repeat;
   final double opacity;
   final bool negativeLeft;
-  // If true, the layer will softly fade in/out during its animation cycle
   final bool fade;
-  // Random phase offset so layers don't sway in sync
-  final double phase;
 
   late final AnimationController controller;
-  late final Animation<double> animation;
+  late final Animation<double> opacityAnimation;
+  Timer? delayTimer;
 
   _CloudLayer({
     required this.asset,
@@ -65,10 +64,29 @@ class _CloudLayer {
     this.repeat = true,
     this.opacity = 1.0,
     this.negativeLeft = false,
-    // sway removed — keep phase and fade only
     this.fade = false,
-    double? phase,
-  }) : phase = phase ?? (Random().nextDouble() * 2 * pi);
+  });
+
+  void dispose() {
+    delayTimer?.cancel();
+    controller.dispose();
+  }
+}
+
+/// 将 [0, 1] 进度映射为三角波淡入淡出透明度，避免使用 `Opacity` saveLayer。
+class _TriangleFadeAnimation extends Animation<double>
+    with AnimationWithParentMixin<double> {
+  @override
+  final Animation<double> parent;
+  final double baseOpacity;
+
+  _TriangleFadeAnimation(this.parent, this.baseOpacity);
+
+  @override
+  double get value {
+    final fadeFactor = (1.0 - (parent.value - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+    return (baseOpacity * fadeFactor).clamp(0.0, 1.0);
+  }
 }
 
 class _CloudBackgroundState extends State<CloudBackground>
@@ -91,7 +109,6 @@ class _CloudBackgroundState extends State<CloudBackground>
         repeat: true,
         opacity: 0.4,
         negativeLeft: false,
-        // sway removed for this layer; keep subtle fade
         fade: true,
       ),
       _CloudLayer(
@@ -102,7 +119,6 @@ class _CloudBackgroundState extends State<CloudBackground>
         duration: widget.cloud2Duration,
         repeat: true,
         negativeLeft: false,
-        // sway removed for this layer
       ),
       _CloudLayer(
         asset: widget.cloud2Asset,
@@ -114,7 +130,6 @@ class _CloudBackgroundState extends State<CloudBackground>
             Duration(seconds: (widget.cloud2Duration.inSeconds / 2).toInt()),
         repeat: true,
         negativeLeft: false,
-        // sway removed for this layer
       ),
       _CloudLayer(
         asset: widget.cloud2Asset,
@@ -125,83 +140,77 @@ class _CloudBackgroundState extends State<CloudBackground>
             Duration(seconds: (widget.cloud2Duration.inSeconds / 2).toInt()),
         repeat: false,
         negativeLeft: true,
-        // sway removed for this layer
         fade: true,
       ),
     ];
 
-    for (var layer in _layers) {
+    for (final layer in _layers) {
       layer.controller =
           AnimationController(duration: layer.duration, vsync: this);
-      layer.animation = Tween(begin: 0.0, end: 1.0).animate(layer.controller);
+      layer.opacityAnimation = layer.fade
+          ? _TriangleFadeAnimation(layer.controller, layer.opacity)
+          : AlwaysStoppedAnimation<double>(layer.opacity.clamp(0.0, 1.0));
 
-      if (layer.startDelay > Duration.zero) {
-        Future.delayed(layer.startDelay, () {
-          if (!mounted) return;
-          if (layer.repeat) {
-            layer.controller.repeat();
-          } else {
-            layer.controller.forward();
-          }
-        });
-      } else {
+      void start() {
+        if (!mounted) return;
         if (layer.repeat) {
           layer.controller.repeat();
         } else {
           layer.controller.forward();
         }
       }
+
+      if (layer.startDelay > Duration.zero) {
+        layer.delayTimer = Timer(layer.startDelay, start);
+      } else {
+        start();
+      }
     }
   }
 
   @override
   void dispose() {
-    for (var layer in _layers) {
-      layer.controller.dispose();
+    for (final layer in _layers) {
+      layer.dispose();
     }
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final screenWidth = MediaQuery.of(context).size.width;
-    return Stack(
-      children: _layers.map((layer) {
-        return AnimatedBuilder(
-          animation: layer.controller,
-          builder: (context, child) {
-            final value = layer.animation.value;
-            final left = layer.negativeLeft
-                ? -layer.width * value
-                : screenWidth - (screenWidth + layer.width) * value;
-
-            final image = Image.asset(
-              layer.asset,
-              width: layer.width,
-              height: layer.height,
-              fit: BoxFit.cover,
-              filterQuality: FilterQuality.low,
-              isAntiAlias: false,
-            );
-
-            // vertical sway removed — keep clouds at their configured top
-            final currentTop = layer.top;
-
-            // compute fade factor if enabled (triangle wave)
-            double fadeFactor = 1.0;
-            if (layer.fade) {
-              fadeFactor = 1.0 - ((value - 0.5).abs() * 2.0);
-              fadeFactor = fadeFactor.clamp(0.0, 1.0);
-            }
-
-            final finalOpacity = (layer.opacity * fadeFactor).clamp(0.0, 1.0);
-
-            final content = Opacity(opacity: finalOpacity, child: image);
-
-            return Positioned(left: left, top: currentTop, child: content);
-          },
-        );
-      }).toList(),
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    return RepaintBoundary(
+      child: Stack(
+        children: [
+          for (final layer in _layers)
+            Positioned(
+              left: 0,
+              top: layer.top,
+              child: AnimatedBuilder(
+                animation: layer.controller,
+                child: Image.asset(
+                  layer.asset,
+                  width: layer.width,
+                  height: layer.height,
+                  fit: BoxFit.cover,
+                  opacity: layer.opacityAnimation,
+                  filterQuality: FilterQuality.low,
+                  isAntiAlias: false,
+                ),
+                builder: (context, child) {
+                  final value = layer.controller.value;
+                  final dx = layer.negativeLeft
+                      ? -layer.width * value
+                      : screenWidth - (screenWidth + layer.width) * value;
+                  return Transform.translate(
+                    offset: Offset(dx, 0),
+                    child: child,
+                  );
+                },
+              ),
+            ),
+        ],
+      ),
     );
   }
 }
