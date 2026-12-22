@@ -1,144 +1,222 @@
 import 'dart:math';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:weather_background_simple/background/image_util.dart';
-import 'package:weather_background_simple/background/weahter_bg.dart';
+import 'package:weather_background_simple/background/weather_bg.dart';
 import 'package:weather_background_simple/background/weather_type.dart';
 
-
-//// 花瓣动画层
-////
-//// 该文件提供基于 `CustomPainter` 的花瓣（或花瓣样式粒子）下落动画：
-//// - 支持不同强度的花瓣（light/middle/heavy）通过 `WeatherType` 区分
-//// - 花瓣支持缩放、透明度、旋转、左右摆动、两层并行渲染以增加深度感
-//// - 重置逻辑被优化为：避免首次堆叠、快速在顶部重新出现以保证屏幕持续有粒子
+/// 花瓣动画层
+///
+/// 基于 `CustomPainter` + `canvas.drawRawAtlas` 的双层花瓣下落动画：
+/// - 支持 light/middle/heavy 三档花瓣密度
+/// - 使用 `Ticker` 按真实帧间隔（delta time）更新位置与旋转，不同刷新率下速度一致
+/// - 通过 `ChangeNotifier` 驱动重绘，零 `setState`、零每帧 `Paint`/`ColorFilter` 分配
 class WeatherFlowerBg extends StatefulWidget {
   final WeatherType weatherType;
   final double viewWidth;
   final double viewHeight;
 
-  const WeatherFlowerBg(
-      {Key? key,
-      required this.weatherType,
-      required this.viewWidth,
-      required this.viewHeight})
-      : super(key: key);
+  const WeatherFlowerBg({
+    super.key,
+    required this.weatherType,
+    required this.viewWidth,
+    required this.viewHeight,
+  });
 
   @override
-  _WeatherFlowerBgState createState() => _WeatherFlowerBgState();
+  State<WeatherFlowerBg> createState() => _WeatherFlowerBgState();
+}
+
+class _FlowerTickNotifier extends ChangeNotifier {
+  void tick() => notifyListeners();
 }
 
 class _WeatherFlowerBgState extends State<WeatherFlowerBg>
     with SingleTickerProviderStateMixin {
-  final List<ui.Image> _images = [];
-  late AnimationController _controller;
+  static final Random _random = Random();
+
+  List<ui.Image> _images = const [];
+  late final Ticker _ticker;
+  final _FlowerTickNotifier _tickNotifier = _FlowerTickNotifier();
   final List<FlowerParams> _flowers = [];
   final List<FlowerParams> _flowersTwo = [];
-  int count = 0;
-  WeatherDataState? _state;
+  Duration _lastElapsed = Duration.zero;
+  Size? _inheritedSize;
 
-  Future<void> fetchImages() async {
-    var image1 = await ImageUtils.getImage('petals1.webp');
-    var image2 = await ImageUtils.getImage('petals2.webp');
-    _images.clear();
-    _images.add(image1);
-    _images.add(image2);
-    _state = WeatherDataState.init;
+  @override
+  void initState() {
+    super.initState();
+    _ticker = createTicker(_onTick);
+    _fetchImages();
+  }
+
+  Future<void> _fetchImages() async {
+    final images =
+        await ImageUtils.preload(const ['petals1.webp', 'petals2.webp']);
+    if (!mounted) return;
+    _images = images;
+    _initParams();
     setState(() {});
   }
 
-  Future<void> initParams() async {
-    _state = WeatherDataState.loading;
-    if (widget.viewWidth != 0 && widget.viewHeight != 0 && _flowers.isEmpty) {
-      if (widget.weatherType == WeatherType.lightFlower) {
-        count = 30;
-      } else if (widget.weatherType == WeatherType.middleFlower) {
-        count = 100;
-      } else if (widget.weatherType == WeatherType.heavyFlower) {
-        count = 200;
-      }
-      var size = SizeInherited.of(context)?.size;
-      var width = size?.width ?? double.infinity;
-      var height = size?.height ?? double.infinity;
-      var widthRatio = width / 392.0 / 2;
-      var heightRatio = height / 817 / 2;
-      // Spread initial Y positions deterministically across the view height to
-      // avoid top-heavy clustering. Add a small jitter per petal and increase
-      // spacing and attempts to reduce initial overlaps.
-      final minSpacing =
-          36.0 * heightRatio; // increased minimal vertical spacing
-      final imageHeight =
-          _images.isNotEmpty ? _images[0].height.toDouble() : 0.0;
+  int _petalCount(WeatherType type) {
+    return switch (type) {
+      WeatherType.lightFlower => 30,
+      WeatherType.middleFlower => 100,
+      WeatherType.heavyFlower => 200,
+      _ => 0,
+    };
+  }
+
+  void _initParams() {
+    if (_images.length < 2 || widget.viewWidth <= 0 || widget.viewHeight <= 0) {
+      return;
+    }
+    _flowers.clear();
+    _flowersTwo.clear();
+
+    if (WeatherUtil.isFlower(widget.weatherType)) {
+      final count = _petalCount(widget.weatherType);
+      final size = _inheritedSize ?? Size(widget.viewWidth, widget.viewHeight);
+      final widthRatio = size.width / 392.0 / 2.0;
+      final heightRatio = size.height / 817.0 / 2.0;
+      final minSpacing = 36.0 * heightRatio;
+      final imageHeight = _images[0].height.toDouble();
+      final jitterRange = widget.viewHeight / max(6, count);
+
       for (int i = 0; i < count; i++) {
-        var flower = FlowerParams(
-          widget.viewWidth,
-          widget.viewHeight,
-          widget.weatherType,
+        _flowers.add(
+          _createInitialPetal(
+            baseY: (i / max(1, count)) * widget.viewHeight,
+            jitterRange: jitterRange,
+            minSpacing: minSpacing,
+            imageHeight: imageHeight,
+            widthRatio: widthRatio,
+            heightRatio: heightRatio,
+            existing: _flowers,
+            preferPositiveShift: true,
+          ),
         );
-        flower.init(widthRatio, heightRatio);
-
-        // Deterministic base position across the height with small jitter
-        double baseY = (i / (count > 0 ? count : 1)) * widget.viewHeight;
-        double jitterRange = widget.viewHeight / max(6, count);
-        double jitter = (Random().nextDouble() - 0.5) * jitterRange;
-        flower.y = baseY + jitter;
-        // clamp within reasonable bounds (allow starting slightly above view)
-        flower.y = max(-imageHeight, min(flower.y, widget.viewHeight));
-
-        // avoid vertical overlap with existing flowers in this layer
-        int attempts = 0;
-        while (attempts < 12) {
-          bool collision = false;
-          for (var existing in _flowers) {
-            if ((existing.y - flower.y).abs() < minSpacing) {
-              collision = true;
-              break;
-            }
-          }
-          if (!collision) break;
-          // shift by a small amount to find a free slot
-          flower.y += minSpacing *
-              (attempts.isEven ? 1 : -1) *
-              (0.5 + Random().nextDouble());
-          flower.y = max(-imageHeight, min(flower.y, widget.viewHeight));
-          attempts++;
-        }
-
-        var flower2 = FlowerParams(
-            widget.viewWidth, widget.viewHeight, widget.weatherType);
-        flower2.init(widthRatio, heightRatio);
-
-        // Stagger second layer so petals don't align exactly with layer one
-        double baseY2 =
-            ((i + 0.5) / (count > 0 ? count : 1)) * widget.viewHeight;
-        double jitter2 = (Random().nextDouble() - 0.5) * jitterRange;
-        flower2.y = baseY2 + jitter2;
-        flower2.y = max(-imageHeight, min(flower2.y, widget.viewHeight));
-
-        attempts = 0;
-        while (attempts < 12) {
-          bool collision = false;
-          for (var existing in _flowersTwo) {
-            if ((existing.y - flower2.y).abs() < minSpacing) {
-              collision = true;
-              break;
-            }
-          }
-          if (!collision) break;
-          flower2.y += minSpacing *
-              (attempts.isEven ? -1 : 1) *
-              (0.5 + Random().nextDouble());
-          flower2.y = max(-imageHeight, min(flower2.y, widget.viewHeight));
-          attempts++;
-        }
-
-        _flowers.add(flower);
-        _flowersTwo.add(flower2);
+        _flowersTwo.add(
+          _createInitialPetal(
+            baseY: ((i + 0.5) / max(1, count)) * widget.viewHeight,
+            jitterRange: jitterRange,
+            minSpacing: minSpacing,
+            imageHeight: imageHeight,
+            widthRatio: widthRatio,
+            heightRatio: heightRatio,
+            existing: _flowersTwo,
+            preferPositiveShift: false,
+          ),
+        );
       }
     }
-    _controller.forward();
-    _state = WeatherDataState.finish;
+
+    if (_flowers.isNotEmpty) {
+      _lastElapsed = Duration.zero;
+      if (!_ticker.isActive) {
+        _ticker.start();
+      }
+    } else if (_ticker.isActive) {
+      _ticker.stop();
+    }
+  }
+
+  FlowerParams _createInitialPetal({
+    required double baseY,
+    required double jitterRange,
+    required double minSpacing,
+    required double imageHeight,
+    required double widthRatio,
+    required double heightRatio,
+    required List<FlowerParams> existing,
+    required bool preferPositiveShift,
+  }) {
+    final flower = FlowerParams(
+      widget.viewWidth,
+      widget.viewHeight,
+      widget.weatherType,
+    )..init(widthRatio, heightRatio, _random);
+
+    final jitter = (_random.nextDouble() - 0.5) * jitterRange;
+    flower.y = (baseY + jitter).clamp(-imageHeight, widget.viewHeight);
+
+    for (int attempts = 0; attempts < 12; attempts++) {
+      bool collision = false;
+      for (final other in existing) {
+        if ((other.y - flower.y).abs() < minSpacing) {
+          collision = true;
+          break;
+        }
+      }
+      if (!collision) break;
+      final sign = (attempts.isEven == preferPositiveShift) ? 1 : -1;
+      flower.y = (flower.y + minSpacing * sign * (0.5 + _random.nextDouble()))
+          .clamp(-imageHeight, widget.viewHeight);
+    }
+    return flower;
+  }
+
+  void _onTick(Duration elapsed) {
+    if (_images.length < 2 || _flowers.isEmpty) return;
+    final dtSeconds = _lastElapsed == Duration.zero
+        ? (1.0 / 60.0)
+        : ((elapsed - _lastElapsed).inMicroseconds / 1000000.0)
+            .clamp(0.0, 0.05);
+    _lastElapsed = elapsed;
+    final step = dtSeconds * 60.0;
+
+    _updateLayer(_flowers, _images[0].height.toDouble(), step);
+    _updateLayer(_flowersTwo, _images[1].height.toDouble(), step);
+    _tickNotifier.tick();
+  }
+
+  void _updateLayer(
+    List<FlowerParams> petals,
+    double imageHeight,
+    double step,
+  ) {
+    for (final params in petals) {
+      params.y += params.speed * step;
+
+      final offsetX = params.direction *
+          sin(params.y / (500 + 100 * params.alpha)) *
+          (0.6 + 0.3 * params.alpha) *
+          params.widthRatio *
+          0.5 *
+          step;
+      params.x += offsetX;
+      params.rotation += params.rotationSpeed * step;
+
+      final petalHeight = imageHeight * params.scale;
+      if (params.y - petalHeight > params.height) {
+        params.reset(_random);
+        final chance = _random.nextDouble();
+        if (chance < 0.7) {
+          params.y = -_random.nextDouble() * (petalHeight * 0.5);
+        } else if (chance < 0.95) {
+          params.y = _random.nextDouble() * (params.height * 0.15);
+        } else {
+          params.y = -_random.nextDouble() * params.height * 0.2;
+        }
+        params.x += (_random.nextDouble() - 0.5) * petalHeight;
+      }
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final size = SizeInherited.of(context)?.size;
+    if (_inheritedSize != size) {
+      _inheritedSize = size;
+      if (_images.length >= 2) {
+        _initParams();
+      }
+    }
   }
 
   @override
@@ -147,166 +225,132 @@ class _WeatherFlowerBgState extends State<WeatherFlowerBg>
     if (oldWidget.weatherType != widget.weatherType ||
         oldWidget.viewWidth != widget.viewWidth ||
         oldWidget.viewHeight != widget.viewHeight) {
-      _flowers.clear();
-      _flowersTwo.clear();
-      initParams();
+      _initParams();
     }
   }
 
   @override
-  void initState() {
-    _controller =
-        AnimationController(duration: const Duration(minutes: 1), vsync: this);
-    CurvedAnimation(parent: _controller, curve: Curves.linear);
-    _controller.addListener(() {
-      setState(() {});
-    });
-    _controller.addStatusListener((status) {
-      if (status == AnimationStatus.completed) {
-        _controller.repeat();
-      }
-    });
-    fetchImages();
-    super.initState();
-  }
-
-  @override
   void dispose() {
-    _controller.dispose();
+    _ticker.dispose();
+    _tickNotifier.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_state == WeatherDataState.init) {
-      initParams();
-    } else if (_state == WeatherDataState.finish) {
-      return CustomPaint(
-        painter: FlowerPainter(this),
-      );
+    if (_images.length < 2 || _flowers.isEmpty) {
+      return const SizedBox.shrink();
     }
-    return Container();
+    return RepaintBoundary(
+      child: CustomPaint(
+        painter: FlowerPainter(
+          imageOne: _images[0],
+          imageTwo: _images[1],
+          flowersOne: _flowers,
+          flowersTwo: _flowersTwo,
+          repaint: _tickNotifier,
+        ),
+      ),
+    );
+  }
+}
+
+class _AtlasLayerBuffer {
+  Float32List transforms = Float32List(0);
+  Float32List rects = Float32List(0);
+  Int32List colors = Int32List(0);
+  int _count = 0;
+
+  void ensure(int count, ui.Image image) {
+    if (_count == count) return;
+    _count = count;
+    transforms = Float32List(count * 4);
+    rects = Float32List(count * 4);
+    colors = Int32List(count);
+
+    final imgW = image.width.toDouble();
+    final imgH = image.height.toDouble();
+    for (int i = 0; i < count; i++) {
+      final offset = i * 4;
+      rects[offset] = 0;
+      rects[offset + 1] = 0;
+      rects[offset + 2] = imgW;
+      rects[offset + 3] = imgH;
+    }
   }
 }
 
 class FlowerPainter extends CustomPainter {
-  _WeatherFlowerBgState _state;
+  final ui.Image imageOne;
+  final ui.Image imageTwo;
+  final List<FlowerParams> flowersOne;
+  final List<FlowerParams> flowersTwo;
 
-  FlowerPainter(this._state);
+  final Paint _paint = Paint()..isAntiAlias = true;
+  final _AtlasLayerBuffer _bufferOne = _AtlasLayerBuffer();
+  final _AtlasLayerBuffer _bufferTwo = _AtlasLayerBuffer();
+
+  FlowerPainter({
+    required this.imageOne,
+    required this.imageTwo,
+    required this.flowersOne,
+    required this.flowersTwo,
+    required Listenable repaint,
+  }) : super(repaint: repaint);
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (WeatherUtil.isFlower(_state.widget.weatherType)) {
-      drawFlower(canvas, size, _state._images[0], _state._flowers);
-      drawFlower(canvas, size, _state._images[1], _state._flowersTwo);
-    }
+    _drawLayer(canvas, imageOne, flowersOne, _bufferOne);
+    _drawLayer(canvas, imageTwo, flowersTwo, _bufferTwo);
   }
 
-  void move(FlowerParams params) {
-    params.y += params.speed;
+  void _drawLayer(
+    Canvas canvas,
+    ui.Image image,
+    List<FlowerParams> petals,
+    _AtlasLayerBuffer buffer,
+  ) {
+    final count = petals.length;
+    if (count == 0) return;
 
-    if (params.y > params.height / params.scale) {
-      params.y = -params.height * params.scale;
-      if (WeatherUtil.isFlower(_state.widget.weatherType) &&
-          _state._images.isNotEmpty) {
-        params.y = -_state._images[0].height.toDouble();
-      }
+    buffer.ensure(count, image);
+    final imgHalfW = image.width * 0.5;
+    final imgHalfH = image.height * 0.5;
+
+    for (int i = 0; i < count; i++) {
+      final p = petals[i];
+      final scos = cos(p.rotation) * p.scale;
+      final ssin = sin(p.rotation) * p.scale;
+      final cx = p.x + imgHalfW * p.scale;
+      final cy = p.y + imgHalfH * p.scale;
+
+      final offset = i * 4;
+      buffer.transforms[offset] = scos;
+      buffer.transforms[offset + 1] = ssin;
+      buffer.transforms[offset + 2] = cx - scos * imgHalfW + ssin * imgHalfH;
+      buffer.transforms[offset + 3] = cy - ssin * imgHalfW - scos * imgHalfH;
+
+      final alphaByte = (p.alpha.clamp(0.0, 1.0) * 255.0).round();
+      buffer.colors[i] = (alphaByte << 24) | 0x00FFFFFF;
     }
 
-    // 新代码（速度减半）
-    double offsetX = params.direction *
-        sin(params.y / (500 + 100 * params.alpha)) * // 加大分母降低频率
-        (0.6 + 0.3 * params.alpha) * // 减小振幅系数
-        params.widthRatio *
-        0.5; // 整体速度减半
-
-    params.x += offsetX;
-
-    // Apply rotational motion during fall
-    params.rotation += params.rotationSpeed;
-
-    // 计算花瓣实际渲染高度
-    final petalHeight = _state._images[0].height * params.scale;
-
-    // 精确边界检测：当花瓣顶部超出屏幕底部时重置
-    if (params.y - petalHeight > params.height) {
-      // 当花瓣超出底部时，重置到靠近顶部的位置（而不是远离屏幕）
-      params.reset();
-      // 让重置后的花瓣更可能出现在屏幕顶部附近或轻微进入屏幕
-      final chance = Random().nextDouble();
-      if (chance < 0.7) {
-        // 大部分情况，放在稍微在屏幕上方的位置，快速回到视图
-        params.y = -Random().nextDouble() * (petalHeight * 0.5);
-      } else if (chance < 0.95) {
-        // 少数情况，从顶部的一小段区域内开始
-        params.y = Random().nextDouble() * (params.height * 0.15);
-      } else {
-        // 极少数仍旧从更高处开始，保持随机性
-        params.y = -Random().nextDouble() * params.height * 0.2;
-      }
-      // 随机微调 X 避免全部在一列
-      params.x += (Random().nextDouble() - 0.5) * petalHeight;
-    }
-
-    // 保持原有边界检测逻辑
-    // if (params.y > params.height / params.scale) {
-    //   params.reset();
-    // }
-  }
-
-  void drawFlower(Canvas canvas, Size size, ui.Image image,
-      List<FlowerParams>? paramsList) {
-    if ((paramsList ?? []).isNotEmpty) {
-      paramsList?.forEach((element) {
-        move(element);
-
-        // 新增：计算缩放后的实际尺寸
-        final scaledWidth = image.width * element.scale;
-        final scaledHeight = image.height * element.scale;
-
-        canvas.save();
-        // 调整变换顺序
-        canvas.translate(
-            element.x + scaledWidth / 2, // 补偿旋转中心偏移
-            element.y + scaledHeight / 2);
-        canvas.rotate(element.rotation);
-        canvas.translate(-scaledWidth / 2, -scaledHeight / 2); // 对齐中心
-        canvas.scale(element.scale, element.scale);
-        var identity = ColorFilter.matrix(<double>[
-          1,
-          0,
-          0,
-          0,
-          0,
-          0,
-          1,
-          0,
-          0,
-          0,
-          0,
-          0,
-          1,
-          0,
-          0,
-          0,
-          0,
-          0,
-          element.alpha,
-          0,
-        ]);
-        final paint = Paint()
-          ..colorFilter = identity
-          ..isAntiAlias = true;
-
-        canvas.drawImage(image, Offset.zero, paint);
-        canvas.restore();
-      });
-    }
+    canvas.drawRawAtlas(
+      image,
+      buffer.transforms,
+      buffer.rects,
+      buffer.colors,
+      BlendMode.modulate,
+      null,
+      _paint,
+    );
   }
 
   @override
-  bool shouldRepaint(CustomPainter oldDelegate) {
-    return true;
+  bool shouldRepaint(covariant FlowerPainter oldDelegate) {
+    return oldDelegate.imageOne != imageOne ||
+        oldDelegate.imageTwo != imageTwo ||
+        oldDelegate.flowersOne != flowersOne ||
+        oldDelegate.flowersTwo != flowersTwo;
   }
 }
 
@@ -324,113 +368,69 @@ class FlowerParams {
   late double scale;
 
   /// 宽度
-  double width;
+  final double width;
 
   /// 高度
-  double height;
+  final double height;
 
   /// 透明度
   late double alpha;
 
   late double rotation;
-  late double rotationSpeed; // 每帧旋转速度
-  late int direction; // 新增方向控制：-1 向左，1 向右
+  late double rotationSpeed;
+  late int direction; // -1 向左，1 向右
 
   /// 天气类型
-  WeatherType weatherType;
+  final WeatherType weatherType;
 
   late double widthRatio;
   late double heightRatio;
 
   FlowerParams(this.width, this.height, this.weatherType);
 
-  void init(widthRatio, heightRatio) {
+  void init(double widthRatio, double heightRatio, Random random) {
     this.widthRatio = widthRatio;
     this.heightRatio = max(heightRatio, 0.65);
-    direction = Random().nextBool() ? 1 : -1;
+    direction = random.nextBool() ? 1 : -1;
 
-    /// 雨 0.1 雪 0.5
-    reset();
-    // Distribute initial Y across the visible height to avoid stacking at top.
-    // Use view height and scale to compute a reasonable range.
+    reset(random);
     final maxStart = (height / max(scale, 0.1)).toInt();
-    y = Random().nextInt(max(1, maxStart)).toDouble();
+    y = random.nextInt(max(1, maxStart)).toDouble();
   }
 
-  void resetEarly() {
-    // 保留原有随机参数
-    double originalSpeed = speed;
-    reset();
-
-    // 保持当前速度（避免重置后速度突变）
-    speed = originalSpeed;
-
-    // 新位置：从屏幕顶部随机位置开始
-    y = -Random().nextInt(200).toDouble(); // 顶部随机偏移
-    // More robust X within bounds after scaling
-    final maxX = max(1, (width / max(scale, 0.1)).toInt());
-    x = (Random().nextInt(maxX).toDouble() - maxX * 0.1) * scale;
+  double _intensityRatio() {
+    return switch (weatherType) {
+      WeatherType.lightFlower => 0.5,
+      WeatherType.middleFlower => 0.75,
+      _ => 1.0,
+    };
   }
 
-  void reset() {
-    double ratio = 1.0;
+  void reset(Random random) {
+    final ratio = _intensityRatio();
+    final randFactor = 0.4 + 0.6 * random.nextDouble();
+    scale = randFactor * 0.8 * heightRatio;
+    speed = (8 * randFactor * ratio * heightRatio) / 8;
+    alpha = 1.0;
+    rotation = random.nextDouble() * 2 * pi;
+    rotationSpeed = (random.nextDouble() - 0.5) * 0.03;
 
-    if (weatherType == WeatherType.lightFlower) {
-      ratio = 0.5;
-    } else if (weatherType == WeatherType.middleFlower) {
-      ratio = 0.75;
-    } else if (weatherType == WeatherType.heavyFlower) {
-      ratio = 1;
-    }
-    if (WeatherUtil.isRainy(weatherType)) {
-      double random = 0.4 + 0.12 * Random().nextDouble() * 5;
-      this.scale = random * 1;
-      this.speed = 30 * random * ratio * heightRatio;
-      this.alpha = random * 0.6;
-      this.rotation = Random().nextDouble() * 2 * pi;
-      x = Random().nextInt(width * 1.2 ~/ scale).toDouble() -
-          width * 0.1 ~/ scale;
-      // small rotation for rain like particles (slower)
-      rotationSpeed = (Random().nextDouble() - 0.5) * 0.02;
-    } else if (WeatherUtil.isFlower(weatherType)) {
-      double random = 0.4 + 0.12 * Random().nextDouble() * 5;
-      this.scale = random * 0.8 * heightRatio;
-      this.speed = (8 * random * ratio * heightRatio) / 8;
-      // this.speed = (8 * random * ratio * heightRatio) ;
-      this.alpha = 1;
+    final safeScale = max(scale, 0.1);
+    final maxX = max(1, (width * 1.2 ~/ safeScale));
+    x = random.nextInt(maxX).toDouble() - (width * 0.1 / safeScale);
 
-      this.rotation = Random().nextDouble() * 2 * pi;
-      x = Random().nextInt(width * 1.2 ~/ scale).toDouble() -
-          width * 0.1 ~/ scale;
-      // flowers rotate a bit while falling (slower)
-      rotationSpeed = (Random().nextDouble() - 0.5) * 0.03;
-    }
-
-    // final maxOffset = (width * 1.2 / scale).toInt();
-    // x = Random().nextDouble() * maxOffset - (maxOffset * 0.1);
-    //
-    // // 根据旋转角度补偿初始位置
-    // final rotationCompensation = cos(rotation) * width * scale / 2;
-    // x += rotationCompensation;
-    //
-    //
-    // Ensure X is within visible bounds
     if (x < 15 || x > width - 15) {
       final maxRange = max(1, (width - 30).toInt());
-      x = Random().nextInt(maxRange).toDouble() + 15;
+      x = random.nextInt(maxRange).toDouble() + 15;
     }
 
-    // Place y near top or slightly inside the view so petals reappear quickly
-    final r = Random().nextDouble();
+    final r = random.nextDouble();
     if (r < 0.75) {
-      // 75% 从屏幕顶部附近或稍上方开始
-      y = -Random().nextDouble() * 20.0;
+      y = -random.nextDouble() * 20.0;
     } else if (r < 0.95) {
-      // 20% 在屏幕顶部小范围内
-      y = Random().nextDouble() * (height * 0.12);
+      y = random.nextDouble() * (height * 0.12);
     } else {
-      // 少数情况仍保持较大偏移
-      y = -Random().nextDouble() * height * 0.3;
+      y = -random.nextDouble() * height * 0.3;
     }
   }
 }

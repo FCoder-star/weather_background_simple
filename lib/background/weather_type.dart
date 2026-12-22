@@ -1,4 +1,4 @@
-import 'package:flutter/cupertino.dart';
+import 'dart:ui';
 
 /// WeatherType
 ///
@@ -22,7 +22,7 @@ enum WeatherType {
   dusty,
   lightFlower,
   middleFlower,
-  heavyFlower
+  heavyFlower,
 }
 
 /// 数据加载状态
@@ -53,7 +53,7 @@ class WeatherUtil {
         weatherType == WeatherType.thunder;
   }
 
-  /// 判断是否下雨，小中大包括雷暴，都是属于雨的类型
+  /// 判断是否为花瓣类型
   static bool isFlower(WeatherType weatherType) {
     return weatherType == WeatherType.lightFlower ||
         weatherType == WeatherType.middleFlower ||
@@ -67,76 +67,51 @@ class WeatherUtil {
         weatherType == WeatherType.heavySnow;
   }
 
-  // 根据天气类型获取背景的颜色值
+  /// 根据天气类型获取背景的颜色值
   static List<Color> getColor(WeatherType weatherType) {
-    switch (weatherType) {
-      case WeatherType.sunny:
-        return [Color(0xFF0071D1), Color(0xFF6DA6E4)];
-      case WeatherType.sunnyNight:
-        return [Color(0xFF061E74), Color(0xFF275E9A)];
-      case WeatherType.cloudy:
-        return [Color(0xFF5C82C1), Color(0xFF95B1DB)];
-      case WeatherType.cloudyNight:
-        return [Color(0xFF2C3A60), Color(0xFF4B6685)];
-      case WeatherType.overcast:
-        return [Color(0xFF8FA3C0), Color(0xFF8C9FB1)];
-      case WeatherType.lightRainy:
-        return [Color(0xFF556782), Color(0xFF7c8b99)];
-      case WeatherType.middleRainy:
-        return [Color(0xFF3A4B65), Color(0xFF495764)];
-      case WeatherType.heavyRainy:
-      case WeatherType.thunder:
-        return [Color(0xFF3B434E), Color(0xFF565D66)];
-      case WeatherType.hazy:
-        return [Color(0xFF989898), Color(0xFF4B4B4B)];
-      case WeatherType.foggy:
-        return [Color(0xFFA6B3C2), Color(0xFF737F88)];
-      case WeatherType.lightSnow:
-        return [Color(0xFF6989BA), Color(0xFF9DB0CE)];
-      case WeatherType.middleSnow:
-        return [Color(0xFF8595AD), Color(0xFF95A4BF)];
-      case WeatherType.heavySnow:
-        return [Color(0xFF98A2BC), Color(0xFFA7ADBF)];
-      case WeatherType.dusty:
-        return [Color(0xFFB99D79), Color(0xFF6C5635)];
-      default:
-        return [Color(0xFF0071D1), Color(0xFF6DA6E4)];
-    }
+    return switch (weatherType) {
+      WeatherType.sunny => const [Color(0xFF0071D1), Color(0xFF6DA6E4)],
+      WeatherType.sunnyNight => const [Color(0xFF061E74), Color(0xFF275E9A)],
+      WeatherType.cloudy => const [Color(0xFF5C82C1), Color(0xFF95B1DB)],
+      WeatherType.cloudyNight => const [Color(0xFF2C3A60), Color(0xFF4B6685)],
+      WeatherType.overcast => const [Color(0xFF8FA3C0), Color(0xFF8C9FB1)],
+      WeatherType.lightRainy => const [Color(0xFF556782), Color(0xFF7C8B99)],
+      WeatherType.middleRainy => const [Color(0xFF3A4B65), Color(0xFF495764)],
+      WeatherType.heavyRainy ||
+      WeatherType.thunder =>
+        const [Color(0xFF3B434E), Color(0xFF565D66)],
+      WeatherType.hazy => const [Color(0xFF989898), Color(0xFF4B4B4B)],
+      WeatherType.foggy => const [Color(0xFFA6B3C2), Color(0xFF737F88)],
+      WeatherType.lightSnow => const [Color(0xFF6989BA), Color(0xFF9DB0CE)],
+      WeatherType.middleSnow => const [Color(0xFF8595AD), Color(0xFF95A4BF)],
+      WeatherType.heavySnow => const [Color(0xFF98A2BC), Color(0xFFA7ADBF)],
+      WeatherType.dusty => const [Color(0xFFB99D79), Color(0xFF6C5635)],
+      WeatherType.lightFlower ||
+      WeatherType.middleFlower ||
+      WeatherType.heavyFlower =>
+        const [Color(0xFFE8B4BC), Color(0xFFF6D5DB)],
+    };
   }
 
-  // 根据天气类型获取天气的描述信息
+  /// 根据天气类型获取天气的描述信息
   static String getWeatherDesc(WeatherType weatherType) {
-    switch (weatherType) {
-      case WeatherType.sunny:
-      case WeatherType.sunnyNight:
-        return "晴";
-      case WeatherType.cloudy:
-      case WeatherType.cloudyNight:
-        return "多云";
-      case WeatherType.overcast:
-        return "阴";
-      case WeatherType.lightRainy:
-        return "小雨";
-      case WeatherType.middleRainy:
-        return "中雨";
-      case WeatherType.heavyRainy:
-        return "大雨";
-      case WeatherType.thunder:
-        return "雷阵雨";
-      case WeatherType.hazy:
-        return "雾";
-      case WeatherType.foggy:
-        return "霾";
-      case WeatherType.lightSnow:
-        return "小雪";
-      case WeatherType.middleSnow:
-        return "中雪";
-      case WeatherType.heavySnow:
-        return "大雪";
-      case WeatherType.dusty:
-        return "浮尘";
-      default:
-        return "晴";
-    }
+    return switch (weatherType) {
+      WeatherType.sunny || WeatherType.sunnyNight => '晴',
+      WeatherType.cloudy || WeatherType.cloudyNight => '多云',
+      WeatherType.overcast => '阴',
+      WeatherType.lightRainy => '小雨',
+      WeatherType.middleRainy => '中雨',
+      WeatherType.heavyRainy => '大雨',
+      WeatherType.thunder => '雷阵雨',
+      WeatherType.hazy => '霾',
+      WeatherType.foggy => '雾',
+      WeatherType.lightSnow => '小雪',
+      WeatherType.middleSnow => '中雪',
+      WeatherType.heavySnow => '大雪',
+      WeatherType.dusty => '浮尘',
+      WeatherType.lightFlower => '落花',
+      WeatherType.middleFlower => '飞花',
+      WeatherType.heavyFlower => '繁花',
+    };
   }
 }
